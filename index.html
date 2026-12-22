@@ -851,27 +851,14 @@
         </div>
         <pre class="code-box" id="appsScriptCode">const SHEET_NAME = "Transactions";
 
-function doGet() {
-  const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEET_NAME);
-  const rows = sheet.getDataRange().getValues();
-  const data = rows.slice(1).filter(r => r[0]).map(r => ({
-    id: String(r[0]),
-    date: r[1] instanceof Date ? Utilities.formatDate(r[1], Session.getScriptTimeZone(), "yyyy-MM-dd") : String(r[1]),
-    type: String(r[2]),
-    category: String(r[3]),
-    desc: String(r[4]),
-    amount: Number(r[5])
-  }));
-  return ContentService.createTextOutput(JSON.stringify(data))
-    .setMimeType(ContentService.MimeType.JSON);
-}
-
-function doPost(e) {
+function handleAction(body) {
   const lock = LockService.getScriptLock();
   lock.waitLock(10000);
   try {
     const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEET_NAME);
-    const body = JSON.parse(e.postData.contents);
+    if (!sheet) {
+      return { ok: false, error: "ไม่พบแผ่นงานชื่อ " + SHEET_NAME };
+    }
     const rows = sheet.getDataRange().getValues();
 
     if (body.action === "add") {
@@ -900,11 +887,44 @@ function doPost(e) {
         }
       });
     }
-    return ContentService.createTextOutput(JSON.stringify({ ok: true }))
-      .setMimeType(ContentService.MimeType.JSON);
+    return { ok: true, action: body.action };
+  } catch (err) {
+    return { ok: false, error: String(err) };
   } finally {
     lock.releaseLock();
   }
+}
+
+function doGet(e) {
+  if (e && e.parameter && e.parameter.payload) {
+    const body = JSON.parse(e.parameter.payload);
+    const result = handleAction(body);
+    return ContentService.createTextOutput(JSON.stringify(result))
+      .setMimeType(ContentService.MimeType.JSON);
+  }
+  const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEET_NAME);
+  if (!sheet) {
+    return ContentService.createTextOutput(JSON.stringify({ ok: false, error: "ไม่พบแผ่นงานชื่อ " + SHEET_NAME }))
+      .setMimeType(ContentService.MimeType.JSON);
+  }
+  const rows = sheet.getDataRange().getValues();
+  const data = rows.slice(1).filter(r => r[0]).map(r => ({
+    id: String(r[0]),
+    date: r[1] instanceof Date ? Utilities.formatDate(r[1], Session.getScriptTimeZone(), "yyyy-MM-dd") : String(r[1]),
+    type: String(r[2]),
+    category: String(r[3]),
+    desc: String(r[4]),
+    amount: Number(r[5])
+  }));
+  return ContentService.createTextOutput(JSON.stringify(data))
+    .setMimeType(ContentService.MimeType.JSON);
+}
+
+function doPost(e) {
+  const body = JSON.parse(e.postData.contents);
+  const result = handleAction(body);
+  return ContentService.createTextOutput(JSON.stringify(result))
+    .setMimeType(ContentService.MimeType.JSON);
 }</pre>
       </div>
 
@@ -1043,6 +1063,30 @@ function doPost(e) {
         if (!sheetUrl) return false;
         syncStatusText.textContent = "กำลังซิงค์...";
         try {
+          const encoded = encodeURIComponent(JSON.stringify(payload));
+          if (encoded.length <= 1500) {
+            try {
+              const sep = sheetUrl.indexOf("?") === -1 ? "?" : "&";
+              const res = await fetch(sheetUrl + sep + "payload=" + encoded, { redirect: "follow" });
+              if (res.ok) {
+                const data = await res.json();
+                if (data && data.ok === true) {
+                  syncDot.classList.add("connected");
+                  syncStatusText.textContent = "ซิงค์ Google Sheets แล้ว";
+                  return true;
+                }
+                if (data && data.ok === false) {
+                  syncDot.classList.remove("connected");
+                  syncStatusText.textContent = "ซิงค์ผิดพลาด";
+                  sheetSyncMsg.textContent = "Google Sheet แจ้งข้อผิดพลาด: " + (data.error || "ไม่ทราบสาเหตุ");
+                  return false;
+                }
+              }
+            } catch (getErr) {
+              // Fall through to POST no-cors
+            }
+          }
+
           await fetch(sheetUrl, {
             method: "POST",
             mode: "no-cors",
@@ -1051,12 +1095,12 @@ function doPost(e) {
             body: JSON.stringify(payload)
           });
           syncDot.classList.add("connected");
-          syncStatusText.textContent = "ซิงค์ Google Sheets แล้ว";
+          syncStatusText.textContent = "ส่งข้อมูลไป Sheet แล้ว";
           return true;
         } catch (e) {
           syncDot.classList.remove("connected");
           syncStatusText.textContent = "ส่งไป Sheet ไม่สำเร็จ (ดูคู่มือ)";
-          sheetSyncMsg.textContent = "ส่งข้อมูลไม่สำเร็จ: หากเปิดผ่านหน้า Preview ระบบจะบล็อกการเชื่อมต่อ กรุณาดาวน์โหลดไฟล์ไปเปิดบนเว็บโฮสต์จริง";
+          sheetSyncMsg.textContent = "ส่งข้อมูลไม่สำเร็จ (" + (e && e.message ? e.message : "Network/CORS") + "): ตรวจสอบว่าเปิดจากเว็บจริง (ไม่ใช่หน้า Preview) และตั้งสิทธิ์ Apps Script เป็น Anyone (ทุกคน)";
           return false;
         }
       }
@@ -1439,6 +1483,14 @@ function doPost(e) {
         const url = sheetUrlInput.value.trim();
         if (!url || !url.startsWith("https://")) {
           sheetSyncMsg.textContent = "กรุณาวางลิงก์ที่ขึ้นต้นด้วย https://";
+          return;
+        }
+        if (url.indexOf("/spreadsheets/") !== -1) {
+          sheetSyncMsg.textContent = "ลิงก์นี้เป็นลิงก์หน้า Google Sheet ไม่ใช่ลิงก์ Web App กรุณากด Deploy ใน Apps Script เพื่อนำลิงก์ที่ลงท้ายด้วย /exec มาวางครับ";
+          return;
+        }
+        if (url.endsWith("/dev")) {
+          sheetSyncMsg.textContent = "ลิงก์ /dev ใช้สำหรับทดสอบเท่านั้น กรุณากด Deploy > New deployment เพื่อใช้ลิงก์ที่ลงท้ายด้วย /exec ครับ";
           return;
         }
         sheetUrl = url;
